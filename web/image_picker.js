@@ -10,7 +10,8 @@ const CUSTOM_WIDGET_TYPE = 'IMAGE_PICKER_UI'
 const STYLE_ID = 'comfy-image-picker-style'
 const SLOT_COUNT = 15
 const MIN_WIDTH = 520
-const MIN_HEIGHT = 760
+const MIN_HEIGHT = 700
+const GALLERY_HEIGHT = 300
 
 let dragPayload = null
 let filesCache = null
@@ -22,14 +23,14 @@ function injectStyle() {
   const style = document.createElement('style')
   style.id = STYLE_ID
   style.textContent = `
-    .ip-root { display: flex; flex-direction: column; gap: 6px; height: 100%; min-height: ${MIN_HEIGHT - 40}px;
+    .ip-root { display: flex; flex-direction: column; gap: 6px; height: auto;
       font-family: inherit; font-size: 11px; color: #d7dde6; box-sizing: border-box; padding: 4px; }
-    .ip-header { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+    .ip-header { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
     .ip-header button { background: #2a3240; color: #d7dde6; border: 1px solid #3d4757; border-radius: 4px;
-      padding: 2px 6px; cursor: pointer; font-size: 11px; line-height: 1.4; }
+      padding: 2px 6px; cursor: pointer; font-size: 11px; line-height: 1.4; white-space: nowrap; }
     .ip-header button:hover { background: #364152; }
     .ip-header button:disabled { opacity: .4; cursor: default; }
-    .ip-breadcrumb { display: flex; align-items: center; gap: 2px; overflow: hidden; flex: 1; min-width: 0; }
+    .ip-breadcrumb { display: flex; align-items: center; gap: 2px; overflow: hidden; flex: 1; min-width: 60px; }
     .ip-crumb { background: transparent !important; border: none !important; color: #8fc7ff !important; padding: 1px 3px !important; }
     .ip-crumb:hover { text-decoration: underline; }
     .ip-crumb-sep { color: #6b7687; }
@@ -45,8 +46,9 @@ function injectStyle() {
       border: none; background: rgba(0,0,0,.7); color: #fff; font-size: 11px; line-height: 1; cursor: pointer; padding: 0; }
     .ip-slot-clear:hover { background: #b33939; }
     .ip-dragover { outline: 2px solid #6fb3ff; outline-offset: -2px; }
-    .ip-gallery-wrap { flex: 1; min-height: 220px; overflow-y: auto; border: 1px solid #2c3441; border-radius: 5px;
-      background: #151a22; padding: 4px; }
+    .ip-gallery-wrap { height: ${GALLERY_HEIGHT}px; max-height: ${GALLERY_HEIGHT}px; overflow-y: auto; border: 1px solid #2c3441;
+      border-radius: 5px; background: #151a22; padding: 4px; box-sizing: border-box; }
+    .ip-gallery-wrap.ip-drop-active { border-color: #6fb3ff; background: #1b2534; }
     .ip-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; }
     .ip-card { border-radius: 4px; overflow: hidden; background: #202733; border: 1px solid #303a49; cursor: pointer;
       display: flex; flex-direction: column; }
@@ -156,9 +158,14 @@ function childFolders(currentPath) {
   return names
 }
 
-function childFiles(currentPath) {
+function childFiles(node, currentPath) {
   const files = (filesCache || []).filter((file) => String(file.subfolder || '') === currentPath)
-  files.sort((a, b) => String(a.filename).localeCompare(String(b.filename), undefined, { sensitivity: 'base' }))
+  const direction = node.__ip?.sortDir === 'oldest' ? 1 : -1
+  files.sort((a, b) => {
+    const diff = ((a.mtime_ns || 0) - (b.mtime_ns || 0)) * direction
+    if (diff !== 0) return diff
+    return String(a.filename).localeCompare(String(b.filename), undefined, { sensitivity: 'base' })
+  })
   return files
 }
 
@@ -277,7 +284,7 @@ function renderGallery(node) {
   galleryEl.innerHTML = ''
   const currentPath = node.__ip.currentPath || ''
   const folders = childFolders(currentPath)
-  const files = childFiles(currentPath)
+  const files = childFiles(node, currentPath)
   if (!folders.length && !files.length) {
     const empty = document.createElement('div')
     empty.className = 'ip-empty'
@@ -319,11 +326,18 @@ function renderGallery(node) {
   }
 }
 
+function updateSortButton(node) {
+  const button = node.__ip.sortButton
+  if (!button) return
+  button.textContent = node.__ip.sortDir === 'oldest' ? 'Sort: Oldest ↑' : 'Sort: Newest ↓'
+}
+
 function renderAll(node) {
   if (!node.__ip) return
   renderSlots(node)
   renderBreadcrumb(node)
   renderGallery(node)
+  updateSortButton(node)
   node.__ip.upButton.disabled = !node.__ip.currentPath
 }
 
@@ -339,6 +353,11 @@ function goUp(node) {
   enterFolder(node, slash >= 0 ? currentPath.slice(0, slash) : '')
 }
 
+function toggleSort(node) {
+  node.__ip.sortDir = node.__ip.sortDir === 'oldest' ? 'newest' : 'oldest'
+  renderAll(node)
+}
+
 async function refreshData(node) {
   try {
     await ensureData(true)
@@ -346,6 +365,28 @@ async function refreshData(node) {
     return
   }
   renderAll(node)
+}
+
+async function uploadFiles(node, fileList) {
+  const files = Array.from(fileList || [])
+  if (!files.length) return
+  const subfolder = node.__ip.currentPath || ''
+  try {
+    for (const file of files) {
+      const form = new FormData()
+      form.append('image', file, file.name)
+      form.append('type', 'input')
+      form.append('subfolder', subfolder)
+      const response = await api.fetchApi('/upload/image', { method: 'POST', body: form })
+      if (!response.ok) {
+        window.alert(`Upload fehlgeschlagen für ${file.name}.`)
+      }
+    }
+    await ensureData(true)
+    renderAll(node)
+  } catch (error) {
+    window.alert(`Upload fehlgeschlagen: ${error}`)
+  }
 }
 
 async function createFolder(node) {
@@ -374,13 +415,16 @@ function buildPickerDom(node) {
   const root = document.createElement('div')
   root.className = 'ip-root'
   root.innerHTML = `
+    <div class="ip-slots"></div>
     <div class="ip-header">
       <button class="ip-up" title="Eine Ebene höher">↑ Up</button>
       <div class="ip-breadcrumb"></div>
       <button class="ip-newfolder" title="Neuen Unterordner erstellen">＋ Folder</button>
+      <button class="ip-addimage" title="Bilder in diesen Ordner hochladen">＋ Image</button>
+      <button class="ip-sort" title="Sortierung umschalten">Sort: Newest ↓</button>
       <button class="ip-refresh" title="Liste neu laden">⟳</button>
+      <input class="ip-file-input" type="file" accept="image/*" multiple style="display:none">
     </div>
-    <div class="ip-slots"></div>
     <div class="ip-gallery-wrap"><div class="ip-gallery"></div></div>
   `
   node.__ip = {
@@ -388,12 +432,36 @@ function buildPickerDom(node) {
     upButton: root.querySelector('.ip-up'),
     crumbEl: root.querySelector('.ip-breadcrumb'),
     slotsEl: root.querySelector('.ip-slots'),
+    galleryWrap: root.querySelector('.ip-gallery-wrap'),
     galleryEl: root.querySelector('.ip-gallery'),
-    currentPath: ''
+    sortButton: root.querySelector('.ip-sort'),
+    fileInput: root.querySelector('.ip-file-input'),
+    currentPath: '',
+    sortDir: 'newest'
   }
   node.__ip.upButton.addEventListener('click', () => goUp(node))
+  node.__ip.sortButton.addEventListener('click', () => toggleSort(node))
   root.querySelector('.ip-newfolder').addEventListener('click', () => createFolder(node))
+  root.querySelector('.ip-addimage').addEventListener('click', () => node.__ip.fileInput.click())
+  node.__ip.fileInput.addEventListener('change', () => {
+    const files = node.__ip.fileInput.files
+    uploadFiles(node, files).finally(() => { node.__ip.fileInput.value = '' })
+  })
   root.querySelector('.ip-refresh').addEventListener('click', () => refreshData(node))
+
+  const galleryWrap = node.__ip.galleryWrap
+  galleryWrap.addEventListener('dragover', (event) => {
+    if (!event.dataTransfer?.types?.includes('Files')) return
+    event.preventDefault()
+    galleryWrap.classList.add('ip-drop-active')
+  })
+  galleryWrap.addEventListener('dragleave', () => galleryWrap.classList.remove('ip-drop-active'))
+  galleryWrap.addEventListener('drop', (event) => {
+    if (!event.dataTransfer?.types?.includes('Files')) return
+    event.preventDefault()
+    galleryWrap.classList.remove('ip-drop-active')
+    uploadFiles(node, event.dataTransfer.files)
+  })
   return root
 }
 
