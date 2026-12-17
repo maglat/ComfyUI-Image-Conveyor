@@ -12,6 +12,7 @@ Generic folder/file operations for both the ComfyUI input and output directories
 import hashlib
 import logging
 import os
+import shutil
 import tempfile
 
 LOGGER = logging.getLogger(__name__)
@@ -266,12 +267,18 @@ def register_picker_routes() -> None:
             return web.json_response({"error": "Malformed request."}, status=400)
 
         root = normalize_root(payload.get("root"))
-        raw_paths = payload.get("relative_paths")
-        if not isinstance(raw_paths, list) or not raw_paths:
-            return web.json_response({"error": "No images selected."}, status=400)
+        raw_paths = payload.get("relative_paths") or []
+        raw_folders = payload.get("relative_folders") or []
+        if not isinstance(raw_paths, list):
+            raw_paths = []
+        if not isinstance(raw_folders, list):
+            raw_folders = []
+        if not raw_paths and not raw_folders:
+            return web.json_response({"error": "Nothing selected."}, status=400)
 
         root_dir = root_directory(root)
         deleted = []
+        deleted_folders = []
         errors = []
         for raw_path in raw_paths:
             try:
@@ -290,8 +297,27 @@ def register_picker_routes() -> None:
                 continue
             deleted.append(relative)
 
+        for raw_folder in raw_folders:
+            try:
+                relative = normalize_relative(raw_folder)
+                target_path = resolve_under(root_dir, relative)
+            except ValueError as exc:
+                errors.append({"path": str(raw_folder), "error": str(exc)})
+                continue
+            if target_path == root_dir or not os.path.isdir(target_path):
+                errors.append({"path": relative, "error": "Folder not found."})
+                continue
+            try:
+                shutil.rmtree(target_path)
+            except OSError as exc:
+                errors.append({"path": relative, "error": str(exc)})
+                continue
+            deleted_folders.append(relative)
+
         if root == "input":
             invalidate_input_caches()
-        return web.json_response({"ok": True, "deleted": deleted, "errors": errors})
+        return web.json_response(
+            {"ok": True, "deleted": deleted, "deleted_folders": deleted_folders, "errors": errors}
+        )
 
     _ROUTES_REGISTERED = True

@@ -55,7 +55,7 @@ function injectStyle() {
     .ip-gallery-wrap { height: ${GALLERY_HEIGHT}px; max-height: ${GALLERY_HEIGHT}px; overflow-y: auto; border: 1px solid #2c3441;
       border-radius: 5px; background: #151a22; padding: 4px; box-sizing: border-box; }
     .ip-gallery-wrap.ip-drop-active { border-color: #6fb3ff; background: #1b2534; }
-    .ip-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; min-height: 100%; }
+    .ip-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; align-content: start; }
     .ip-card { border-radius: 4px; overflow: hidden; background: #202733; border: 1px solid #303a49; cursor: pointer;
       display: flex; flex-direction: column; }
     .ip-card:hover { border-color: #5b8fd0; }
@@ -208,6 +208,9 @@ function updateSelectionDom(node) {
   const selected = node.__ip.selected
   for (const card of node.__ip.domRoot.querySelectorAll('.ip-image-card')) {
     card.classList.toggle('ip-selected', selected.has(card.dataset.path))
+  }
+  for (const card of node.__ip.domRoot.querySelectorAll('.ip-folder-card')) {
+    card.classList.toggle('ip-selected', selected.has(`${card.dataset.folder}/`))
   }
   updateDeleteButton(node)
 }
@@ -362,12 +365,27 @@ function renderGallery(node) {
     return
   }
   for (const name of folders) {
+    const folderPath = currentPath ? `${currentPath}/${name}` : name
     const card = document.createElement('div')
     card.className = 'ip-card ip-folder-card'
-    card.title = `${name} — Doppelklick zum Öffnen, Bilder hierher ziehen zum Verschieben`
+    card.dataset.folder = folderPath
+    card.title = `${name} — Doppelklick zum Öffnen, Klick zum Auswählen, Bilder hierher ziehen zum Verschieben`
     card.innerHTML = `<div class="ip-folder-icon">📁</div><div class="ip-card-name">${escapeHtml(name)}</div>`
-    card.addEventListener('dblclick', () => enterFolder(node, currentPath ? `${currentPath}/${name}` : name))
-    attachMoveDrop(card, node, currentPath ? `${currentPath}/${name}` : name)
+    card.addEventListener('click', (event) => {
+      event.stopPropagation()
+      const selected = node.__ip.selected
+      const key = `${folderPath}/`
+      if (event.ctrlKey || event.metaKey) {
+        if (selected.has(key)) selected.delete(key)
+        else selected.add(key)
+      } else {
+        selected.clear()
+        selected.add(key)
+      }
+      updateSelectionDom(node)
+    })
+    card.addEventListener('dblclick', () => enterFolder(node, folderPath))
+    attachMoveDrop(card, node, folderPath)
     galleryEl.appendChild(card)
   }
   for (const file of files) {
@@ -528,28 +546,36 @@ async function moveImages(node, paths, destinationSubfolder) {
 }
 
 async function deleteSelected(node) {
-  const paths = [...node.__ip.selected]
-  if (!paths.length) return
+  const selected = [...node.__ip.selected]
+  const files = selected.filter((key) => !key.endsWith('/'))
+  const folders = selected.filter((key) => key.endsWith('/')).map((key) => key.slice(0, -1))
+  if (!files.length && !folders.length) return
   const root = node.__ip.rootName
-  const ok = window.confirm(`${paths.length} Bild(er) endgültig von der Festplatte löschen?`)
+  const parts = []
+  if (files.length) parts.push(`${files.length} Bild(er)`)
+  if (folders.length) parts.push(`${folders.length} Ordner inkl. Inhalt`)
+  const ok = window.confirm(`${parts.join(' und ')} endgültig von der Festplatte löschen?`)
   if (!ok) return
   try {
     const response = await api.fetchApi('/image-conveyor-picker/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ root, relative_paths: paths })
+      body: JSON.stringify({ root, relative_paths: files, relative_folders: folders })
     })
     const json = await response.json().catch(() => ({}))
     if (!response.ok) {
       window.alert(json.error || 'Löschen fehlgeschlagen.')
       return
     }
-    const deleted = new Set(json.deleted || [])
+    const deletedFiles = new Set(json.deleted || [])
+    const deletedFolders = json.deleted_folders || []
     const slots = readSlots(node)
     let changed = false
     slots.forEach((slot, index) => {
       if (!slot || slot.type !== root) return
-      if (deleted.has(slotPath(slot))) {
+      const path = slotPath(slot)
+      const inDeletedFolder = deletedFolders.some((folder) => path === folder || path.startsWith(`${folder}/`))
+      if (deletedFiles.has(path) || inDeletedFolder) {
         slots[index] = null
         changed = true
       }
