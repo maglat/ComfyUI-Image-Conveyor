@@ -215,11 +215,22 @@ function updateSelectionDom(node) {
   updateDeleteButton(node)
 }
 
+function visibleSlotIndices(node) {
+  const connected = []
+  const outputs = node.outputs || []
+  outputs.forEach((output, index) => {
+    if (index < SLOT_COUNT && Array.isArray(output.links) && output.links.length > 0) connected.push(index)
+  })
+  if (!connected.length) return Array.from({ length: SLOT_COUNT }, (_unused, index) => index)
+  return connected.sort((a, b) => a - b)
+}
+
 function renderSlots(node) {
   const slotsEl = node.__ip.slotsEl
   slotsEl.innerHTML = ''
   const slots = readSlots(node)
-  slots.forEach((slot, index) => {
+  visibleSlotIndices(node).forEach((index) => {
+    const slot = slots[index]
     const cell = document.createElement('div')
     cell.className = 'ip-slot' + (slot ? ' ip-slot-filled' : '')
     cell.dataset.index = String(index)
@@ -719,6 +730,11 @@ function initializeNode(node) {
   node.onConfigure = function (...args) {
     previousConfigure?.apply(this, args)
     requestAnimationFrame(() => renderAll(node))
+  }
+  const previousConnectionsChange = node.onConnectionsChange
+  node.onConnectionsChange = function (type, index, connected, linkInfo, ioSlot) {
+    previousConnectionsChange?.apply(this, arguments)
+    if (type === 2) renderSlots(node)
   }
 }
 
