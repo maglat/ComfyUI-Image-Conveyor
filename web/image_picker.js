@@ -12,11 +12,14 @@ const SLOT_COUNT = 15
 const MIN_WIDTH = 520
 const MIN_HEIGHT = 700
 const GALLERY_HEIGHT = 300
+const ROOTS = ['input', 'output']
 
 let dragPayload = null
-let filesCache = null
-let dirsCache = null
-let dataPromise = null
+const rootCache = {
+  input: { files: null, dirs: null },
+  output: { files: null, dirs: null }
+}
+const dataPromises = {}
 
 function injectStyle() {
   if (document.getElementById(STYLE_ID)) return
@@ -30,6 +33,9 @@ function injectStyle() {
       padding: 2px 6px; cursor: pointer; font-size: 11px; line-height: 1.4; white-space: nowrap; }
     .ip-header button:hover { background: #364152; }
     .ip-header button:disabled { opacity: .4; cursor: default; }
+    .ip-header button.ip-root-btn.active { background: #3d6ea8; border-color: #6fb3ff; color: #fff; }
+    .ip-header button.ip-delete-btn { border-color: #7a3b3b; }
+    .ip-header button.ip-delete-btn:not(:disabled):hover { background: #8c3b3b; }
     .ip-breadcrumb { display: flex; align-items: center; gap: 2px; overflow: hidden; flex: 1; min-width: 60px; }
     .ip-crumb { background: transparent !important; border: none !important; color: #8fc7ff !important; padding: 1px 3px !important; }
     .ip-crumb:hover { text-decoration: underline; }
@@ -49,15 +55,17 @@ function injectStyle() {
     .ip-gallery-wrap { height: ${GALLERY_HEIGHT}px; max-height: ${GALLERY_HEIGHT}px; overflow-y: auto; border: 1px solid #2c3441;
       border-radius: 5px; background: #151a22; padding: 4px; box-sizing: border-box; }
     .ip-gallery-wrap.ip-drop-active { border-color: #6fb3ff; background: #1b2534; }
-    .ip-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; }
+    .ip-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; min-height: 100%; }
     .ip-card { border-radius: 4px; overflow: hidden; background: #202733; border: 1px solid #303a49; cursor: pointer;
       display: flex; flex-direction: column; }
     .ip-card:hover { border-color: #5b8fd0; }
     .ip-image-card { cursor: grab; }
+    .ip-image-card.ip-selected { border-color: #6fb3ff; box-shadow: 0 0 0 2px rgba(111,179,255,.55) inset; background: #26364c; }
     .ip-card img { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; display: block; pointer-events: none; background: #111; }
     .ip-card-name { font-size: 9px; padding: 2px 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
       color: #aeb8c7; }
     .ip-folder-card { align-items: center; justify-content: center; padding: 6px 2px; background: #232c3b; }
+    .ip-folder-card.ip-dragover { outline: 2px solid #6fb3ff; outline-offset: -2px; background: #26364c; }
     .ip-folder-icon { font-size: 26px; line-height: 1; }
     .ip-empty { color: #6f7b8d; padding: 10px; text-align: center; grid-column: 1 / -1; }
   `
@@ -70,28 +78,29 @@ function escapeHtml(value) {
   }[ch]))
 }
 
-function thumbUrl(relativePath, size = 128) {
-  return `/image-conveyor/thumbnail?relative_path=${encodeURIComponent(relativePath)}&size=${size}`
+function thumbUrl(root, relativePath, size = 128) {
+  return `/image-conveyor-picker/thumbnail?root=${encodeURIComponent(root)}&relative_path=${encodeURIComponent(relativePath)}&size=${size}`
 }
 
-async function ensureData(force = false) {
-  if (!force && filesCache && dirsCache) return
-  if (!force && dataPromise) return dataPromise
+async function ensureData(root, force = false) {
+  const cache = rootCache[root]
+  if (!force && cache.files && cache.dirs) return
+  if (!force && dataPromises[root]) return dataPromises[root]
   const promise = (async () => {
     const [filesRes, dirsRes] = await Promise.all([
-      api.fetchApi('/image-conveyor/input-files' + (force ? '?refresh=1' : '')),
-      api.fetchApi('/image-conveyor/input-directories')
+      api.fetchApi(`/image-conveyor-picker/files?root=${root}`),
+      api.fetchApi(`/image-conveyor-picker/directories?root=${root}`)
     ])
     const filesJson = await filesRes.json()
     const dirsJson = await dirsRes.json()
-    filesCache = Array.isArray(filesJson.files) ? filesJson.files : []
-    dirsCache = Array.isArray(dirsJson.directories) ? dirsJson.directories : []
+    cache.files = Array.isArray(filesJson.files) ? filesJson.files : []
+    cache.dirs = Array.isArray(dirsJson.directories) ? dirsJson.directories : []
   })()
-  dataPromise = promise
+  dataPromises[root] = promise
   try {
     await promise
   } finally {
-    dataPromise = null
+    delete dataPromises[root]
   }
 }
 
@@ -102,14 +111,23 @@ function stateWidgetOf(node) {
 function normalizeSlot(value) {
   if (!value || typeof value !== 'object') return null
   const annotated = String(value.annotated || '').trim()
-  if (!annotated.endsWith(' [input]')) return null
-  const relativePath = annotated.slice(0, -' [input]'.length)
+  let type = null
+  let relativePath = ''
+  if (annotated.endsWith(' [input]')) {
+    type = 'input'
+    relativePath = annotated.slice(0, -' [input]'.length)
+  } else if (annotated.endsWith(' [output]')) {
+    type = 'output'
+    relativePath = annotated.slice(0, -' [output]'.length)
+  } else {
+    return null
+  }
   const slash = relativePath.lastIndexOf('/')
   return {
     annotated,
     filename: slash >= 0 ? relativePath.slice(slash + 1) : relativePath,
     subfolder: slash >= 0 ? relativePath.slice(0, slash) : '',
-    type: 'input'
+    type
   }
 }
 
@@ -134,21 +152,21 @@ function writeSlots(node, slots) {
   node.graph?.change?.()
 }
 
-function slotFromPath(relativePath) {
+function slotFromPath(relativePath, type = 'input') {
   const slash = relativePath.lastIndexOf('/')
   const filename = slash >= 0 ? relativePath.slice(slash + 1) : relativePath
   const subfolder = slash >= 0 ? relativePath.slice(0, slash) : ''
-  return { annotated: `${relativePath} [input]`, filename, subfolder, type: 'input' }
+  return { annotated: `${relativePath} [${type}]`, filename, subfolder, type }
 }
 
 function slotPath(slot) {
-  return slot.annotated.slice(0, -' [input]'.length)
+  return slot.annotated.slice(0, slot.type === 'output' ? -' [output]'.length : -' [input]'.length)
 }
 
-function childFolders(currentPath) {
+function childFolders(root, currentPath) {
   const prefix = currentPath ? `${currentPath}/` : ''
   const names = []
-  for (const directory of dirsCache || []) {
+  for (const directory of rootCache[root].dirs || []) {
     if (!directory.startsWith(prefix)) continue
     const rest = directory.slice(prefix.length)
     if (!rest || rest.includes('/')) continue
@@ -158,8 +176,8 @@ function childFolders(currentPath) {
   return names
 }
 
-function childFiles(node, currentPath) {
-  const files = (filesCache || []).filter((file) => String(file.subfolder || '') === currentPath)
+function childFiles(node, root, currentPath) {
+  const files = (rootCache[root].files || []).filter((file) => String(file.subfolder || '') === currentPath)
   const direction = node.__ip?.sortDir === 'oldest' ? 1 : -1
   files.sort((a, b) => {
     const diff = ((a.mtime_ns || 0) - (b.mtime_ns || 0)) * direction
@@ -167,6 +185,31 @@ function childFiles(node, currentPath) {
     return String(a.filename).localeCompare(String(b.filename), undefined, { sensitivity: 'base' })
   })
   return files
+}
+
+function updateDeleteButton(node) {
+  const button = node.__ip.deleteButton
+  if (!button) return
+  button.disabled = node.__ip.selected.size === 0
+  button.textContent = node.__ip.selected.size > 0 ? `🗑 Delete (${node.__ip.selected.size})` : '🗑 Delete'
+}
+
+function updateRootButtons(node) {
+  for (const button of node.__ip.rootButtons) {
+    button.classList.toggle('active', button.dataset.root === node.__ip.rootName)
+  }
+  node.__ip.addImageButton.disabled = node.__ip.rootName !== 'input'
+  node.__ip.addImageButton.title = node.__ip.rootName === 'input'
+    ? 'Bilder in diesen Ordner hochladen'
+    : 'Upload nur im Input-Ordner möglich'
+}
+
+function updateSelectionDom(node) {
+  const selected = node.__ip.selected
+  for (const card of node.__ip.domRoot.querySelectorAll('.ip-image-card')) {
+    card.classList.toggle('ip-selected', selected.has(card.dataset.path))
+  }
+  updateDeleteButton(node)
 }
 
 function renderSlots(node) {
@@ -177,10 +220,10 @@ function renderSlots(node) {
     const cell = document.createElement('div')
     cell.className = 'ip-slot' + (slot ? ' ip-slot-filled' : '')
     cell.dataset.index = String(index)
-    cell.title = slot ? slotPath(slot) : `Ref ${index + 1} — Bild hierher ziehen`
+    cell.title = slot ? `${slotPath(slot)} [${slot.type}]` : `Ref ${index + 1} — Bild hierher ziehen`
     if (slot) {
       const img = document.createElement('img')
-      img.src = thumbUrl(slotPath(slot))
+      img.src = thumbUrl(slot.type, slotPath(slot))
       img.loading = 'lazy'
       img.draggable = false
       cell.appendChild(img)
@@ -233,7 +276,9 @@ function handleSlotDrop(node, targetIndex) {
   if (!payload) return
   const slots = readSlots(node)
   if (payload.type === 'file') {
-    slots[targetIndex] = slotFromPath(payload.path)
+    slots[targetIndex] = slotFromPath(payload.path, payload.root)
+  } else if (payload.type === 'files') {
+    slots[targetIndex] = slotFromPath(payload.paths[0], payload.root)
   } else if (payload.type === 'slot') {
     if (payload.index === targetIndex) return
     const tmp = slots[targetIndex]
@@ -244,13 +289,32 @@ function handleSlotDrop(node, targetIndex) {
   renderSlots(node)
 }
 
-function assignToFirstEmpty(node, relativePath) {
+function assignToFirstEmpty(node, relativePath, root) {
   const slots = readSlots(node)
   const emptyIndex = slots.findIndex((slot) => slot === null)
   if (emptyIndex < 0) return
-  slots[emptyIndex] = slotFromPath(relativePath)
+  slots[emptyIndex] = slotFromPath(relativePath, root)
   writeSlots(node, slots)
   renderSlots(node)
+}
+
+function attachMoveDrop(target, node, destinationSubfolder) {
+  target.addEventListener('dragover', (event) => {
+    if (!dragPayload || dragPayload.type === 'slot') return
+    event.preventDefault()
+    target.classList.add('ip-dragover')
+  })
+  target.addEventListener('dragleave', () => target.classList.remove('ip-dragover'))
+  target.addEventListener('drop', (event) => {
+    if (!dragPayload || dragPayload.type === 'slot') return
+    event.preventDefault()
+    event.stopPropagation()
+    target.classList.remove('ip-dragover')
+    const payload = dragPayload
+    dragPayload = null
+    const paths = payload.type === 'files' ? payload.paths : [payload.path]
+    moveImages(node, paths, destinationSubfolder)
+  })
 }
 
 function renderBreadcrumb(node) {
@@ -259,8 +323,10 @@ function renderBreadcrumb(node) {
   const currentPath = node.__ip.currentPath || ''
   const rootButton = document.createElement('button')
   rootButton.className = 'ip-crumb'
-  rootButton.textContent = 'input'
+  rootButton.textContent = node.__ip.rootName
+  rootButton.title = `Zu ${node.__ip.rootName}/ wechseln (Bilder hierher ziehen zum Verschieben)`
   rootButton.addEventListener('click', () => enterFolder(node, ''))
+  attachMoveDrop(rootButton, node, '')
   crumbEl.appendChild(rootButton)
   if (!currentPath) return
   let accumulated = ''
@@ -273,8 +339,10 @@ function renderBreadcrumb(node) {
     const button = document.createElement('button')
     button.className = 'ip-crumb'
     button.textContent = part
+    button.title = `Bilder hierher ziehen zum Verschieben nach ${accumulated}`
     const target = accumulated
     button.addEventListener('click', () => enterFolder(node, target))
+    attachMoveDrop(button, node, target)
     crumbEl.appendChild(button)
   }
 }
@@ -282,9 +350,10 @@ function renderBreadcrumb(node) {
 function renderGallery(node) {
   const galleryEl = node.__ip.galleryEl
   galleryEl.innerHTML = ''
+  const root = node.__ip.rootName
   const currentPath = node.__ip.currentPath || ''
-  const folders = childFolders(currentPath)
-  const files = childFiles(node, currentPath)
+  const folders = childFolders(root, currentPath)
+  const files = childFiles(node, root, currentPath)
   if (!folders.length && !files.length) {
     const empty = document.createElement('div')
     empty.className = 'ip-empty'
@@ -295,19 +364,21 @@ function renderGallery(node) {
   for (const name of folders) {
     const card = document.createElement('div')
     card.className = 'ip-card ip-folder-card'
-    card.title = `${name} — Doppelklick zum Öffnen`
+    card.title = `${name} — Doppelklick zum Öffnen, Bilder hierher ziehen zum Verschieben`
     card.innerHTML = `<div class="ip-folder-icon">📁</div><div class="ip-card-name">${escapeHtml(name)}</div>`
     card.addEventListener('dblclick', () => enterFolder(node, currentPath ? `${currentPath}/${name}` : name))
+    attachMoveDrop(card, node, currentPath ? `${currentPath}/${name}` : name)
     galleryEl.appendChild(card)
   }
   for (const file of files) {
     const relativePath = file.relative_path
     const card = document.createElement('div')
     card.className = 'ip-card ip-image-card'
-    card.title = `${relativePath} — auf einen Slot ziehen`
+    card.dataset.path = relativePath
+    card.title = `${relativePath} — auf Slot ziehen, auf Ordner ziehen zum Verschieben`
     card.draggable = true
     const img = document.createElement('img')
-    img.src = thumbUrl(relativePath)
+    img.src = thumbUrl(root, relativePath)
     img.loading = 'lazy'
     img.draggable = false
     const nameEl = document.createElement('div')
@@ -315,15 +386,30 @@ function renderGallery(node) {
     nameEl.textContent = file.filename
     card.appendChild(img)
     card.appendChild(nameEl)
+    card.addEventListener('click', (event) => {
+      event.stopPropagation()
+      const selected = node.__ip.selected
+      if (event.ctrlKey || event.metaKey) {
+        if (selected.has(relativePath)) selected.delete(relativePath)
+        else selected.add(relativePath)
+      } else {
+        selected.clear()
+        selected.add(relativePath)
+      }
+      updateSelectionDom(node)
+    })
     card.addEventListener('dragstart', (event) => {
-      dragPayload = { type: 'file', path: relativePath }
-      event.dataTransfer.effectAllowed = 'copy'
-      event.dataTransfer.setData('text/plain', relativePath)
+      const selected = node.__ip.selected
+      const paths = selected.has(relativePath) ? [...selected] : [relativePath]
+      dragPayload = { type: 'files', paths, root }
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', paths.join('\n'))
     })
     card.addEventListener('dragend', () => { dragPayload = null })
-    card.addEventListener('dblclick', () => assignToFirstEmpty(node, relativePath))
+    card.addEventListener('dblclick', () => assignToFirstEmpty(node, relativePath, root))
     galleryEl.appendChild(card)
   }
+  updateSelectionDom(node)
 }
 
 function updateSortButton(node) {
@@ -338,11 +424,14 @@ function renderAll(node) {
   renderBreadcrumb(node)
   renderGallery(node)
   updateSortButton(node)
+  updateRootButtons(node)
+  updateDeleteButton(node)
   node.__ip.upButton.disabled = !node.__ip.currentPath
 }
 
 function enterFolder(node, path) {
   node.__ip.currentPath = path || ''
+  node.__ip.selected.clear()
   renderAll(node)
 }
 
@@ -353,14 +442,24 @@ function goUp(node) {
   enterFolder(node, slash >= 0 ? currentPath.slice(0, slash) : '')
 }
 
+function switchRoot(node, root) {
+  if (node.__ip.rootName === root) return
+  node.__ip.rootName = root
+  node.__ip.currentPath = ''
+  node.__ip.selected.clear()
+  renderAll(node)
+  ensureData(root).then(() => renderAll(node)).catch(() => {})
+}
+
 function toggleSort(node) {
   node.__ip.sortDir = node.__ip.sortDir === 'oldest' ? 'newest' : 'oldest'
   renderAll(node)
 }
 
 async function refreshData(node) {
+  const root = node.__ip.rootName
   try {
-    await ensureData(true)
+    await ensureData(root, true)
   } catch {
     return
   }
@@ -368,6 +467,7 @@ async function refreshData(node) {
 }
 
 async function uploadFiles(node, fileList) {
+  if (node.__ip.rootName !== 'input') return
   const files = Array.from(fileList || [])
   if (!files.length) return
   const subfolder = node.__ip.currentPath || ''
@@ -382,28 +482,103 @@ async function uploadFiles(node, fileList) {
         window.alert(`Upload fehlgeschlagen für ${file.name}.`)
       }
     }
-    await ensureData(true)
+    await ensureData('input', true)
     renderAll(node)
   } catch (error) {
     window.alert(`Upload fehlgeschlagen: ${error}`)
   }
 }
 
+function remapSlots(node, root, mapping) {
+  const slots = readSlots(node)
+  let changed = false
+  slots.forEach((slot, index) => {
+    if (!slot || slot.type !== root) return
+    const path = slotPath(slot)
+    if (mapping.has(path)) {
+      slots[index] = slotFromPath(mapping.get(path), root)
+      changed = true
+    }
+  })
+  if (changed) writeSlots(node, slots)
+}
+
+async function moveImages(node, paths, destinationSubfolder) {
+  if (!paths.length) return
+  const root = node.__ip.rootName
+  try {
+    const response = await api.fetchApi('/image-conveyor-picker/move', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ root, relative_paths: paths, destination_subfolder: destinationSubfolder })
+    })
+    const json = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      window.alert(json.error || 'Verschieben fehlgeschlagen.')
+      return
+    }
+    const mapping = new Map((json.moved || []).map((entry) => [entry.from, entry.to]))
+    remapSlots(node, root, mapping)
+    node.__ip.selected.clear()
+    await ensureData(root, true)
+    renderAll(node)
+  } catch (error) {
+    window.alert(`Verschieben fehlgeschlagen: ${error}`)
+  }
+}
+
+async function deleteSelected(node) {
+  const paths = [...node.__ip.selected]
+  if (!paths.length) return
+  const root = node.__ip.rootName
+  const ok = window.confirm(`${paths.length} Bild(er) endgültig von der Festplatte löschen?`)
+  if (!ok) return
+  try {
+    const response = await api.fetchApi('/image-conveyor-picker/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ root, relative_paths: paths })
+    })
+    const json = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      window.alert(json.error || 'Löschen fehlgeschlagen.')
+      return
+    }
+    const deleted = new Set(json.deleted || [])
+    const slots = readSlots(node)
+    let changed = false
+    slots.forEach((slot, index) => {
+      if (!slot || slot.type !== root) return
+      if (deleted.has(slotPath(slot))) {
+        slots[index] = null
+        changed = true
+      }
+    })
+    if (changed) writeSlots(node, slots)
+    node.__ip.selected.clear()
+    await ensureData(root, true)
+    renderAll(node)
+  } catch (error) {
+    window.alert(`Löschen fehlgeschlagen: ${error}`)
+  }
+}
+
 async function createFolder(node) {
   const name = (window.prompt('Name des neuen Unterordners:') || '').trim()
   if (!name) return
+  const root = node.__ip.rootName
   try {
     const response = await api.fetchApi('/image-conveyor-picker/mkdir', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ parent: node.__ip.currentPath || '', name })
+      body: JSON.stringify({ root, parent: node.__ip.currentPath || '', name })
     })
     const json = await response.json().catch(() => ({}))
     if (!response.ok) {
       window.alert(json.error || 'Ordner konnte nicht erstellt werden.')
       return
     }
-    await ensureData(true)
+    await ensureData(root, true)
     renderAll(node)
   } catch (error) {
     window.alert(`Ordner konnte nicht erstellt werden: ${error}`)
@@ -418,36 +593,73 @@ function buildPickerDom(node) {
     <div class="ip-slots"></div>
     <div class="ip-header">
       <button class="ip-up" title="Eine Ebene höher">↑ Up</button>
+      <button class="ip-root-btn ip-root-input active" data-root="input" title="Input-Ordner anzeigen">Input</button>
+      <button class="ip-root-btn ip-root-output" data-root="output" title="Output-Ordner anzeigen">Output</button>
       <div class="ip-breadcrumb"></div>
       <button class="ip-newfolder" title="Neuen Unterordner erstellen">＋ Folder</button>
       <button class="ip-addimage" title="Bilder in diesen Ordner hochladen">＋ Image</button>
       <button class="ip-sort" title="Sortierung umschalten">Sort: Newest ↓</button>
+      <button class="ip-delete ip-delete-btn" title="Ausgewählte Bilder endgültig löschen">🗑 Delete</button>
       <button class="ip-refresh" title="Liste neu laden">⟳</button>
       <input class="ip-file-input" type="file" accept="image/*" multiple style="display:none">
     </div>
     <div class="ip-gallery-wrap"><div class="ip-gallery"></div></div>
   `
   node.__ip = {
-    root,
+    domRoot: root,
     upButton: root.querySelector('.ip-up'),
+    rootButtons: [...root.querySelectorAll('.ip-root-btn')],
     crumbEl: root.querySelector('.ip-breadcrumb'),
     slotsEl: root.querySelector('.ip-slots'),
     galleryWrap: root.querySelector('.ip-gallery-wrap'),
     galleryEl: root.querySelector('.ip-gallery'),
     sortButton: root.querySelector('.ip-sort'),
+    deleteButton: root.querySelector('.ip-delete'),
+    addImageButton: root.querySelector('.ip-addimage'),
     fileInput: root.querySelector('.ip-file-input'),
     currentPath: '',
-    sortDir: 'newest'
+    sortDir: 'newest',
+    rootName: 'input',
+    selected: new Set()
   }
   node.__ip.upButton.addEventListener('click', () => goUp(node))
+  node.__ip.upButton.addEventListener('dragover', (event) => {
+    if (!dragPayload || dragPayload.type === 'slot') return
+    event.preventDefault()
+    node.__ip.upButton.classList.add('ip-dragover')
+  })
+  node.__ip.upButton.addEventListener('dragleave', () => node.__ip.upButton.classList.remove('ip-dragover'))
+  node.__ip.upButton.addEventListener('drop', (event) => {
+    if (!dragPayload) return
+    const payload = dragPayload
+    dragPayload = null
+    event.preventDefault()
+    event.stopPropagation()
+    node.__ip.upButton.classList.remove('ip-dragover')
+    const paths = payload.type === 'files' ? payload.paths : [payload.path]
+    const currentPath = node.__ip.currentPath || ''
+    const slash = currentPath.lastIndexOf('/')
+    moveImages(node, paths, slash >= 0 ? currentPath.slice(0, slash) : '')
+  })
+  for (const button of node.__ip.rootButtons) {
+    button.addEventListener('click', () => switchRoot(node, button.dataset.root))
+  }
   node.__ip.sortButton.addEventListener('click', () => toggleSort(node))
+  node.__ip.deleteButton.addEventListener('click', () => deleteSelected(node))
+  node.__ip.deleteButton.disabled = true
   root.querySelector('.ip-newfolder').addEventListener('click', () => createFolder(node))
-  root.querySelector('.ip-addimage').addEventListener('click', () => node.__ip.fileInput.click())
+  node.__ip.addImageButton.addEventListener('click', () => node.__ip.fileInput.click())
   node.__ip.fileInput.addEventListener('change', () => {
     const files = node.__ip.fileInput.files
     uploadFiles(node, files).finally(() => { node.__ip.fileInput.value = '' })
   })
   root.querySelector('.ip-refresh').addEventListener('click', () => refreshData(node))
+
+  node.__ip.galleryEl.addEventListener('click', (event) => {
+    if (event.target !== node.__ip.galleryEl) return
+    node.__ip.selected.clear()
+    updateSelectionDom(node)
+  })
 
   const galleryWrap = node.__ip.galleryWrap
   galleryWrap.addEventListener('dragover', (event) => {
@@ -476,7 +688,7 @@ function initializeNode(node) {
   const oldSize = node.size || [MIN_WIDTH, MIN_HEIGHT]
   node.setSize?.([Math.max(oldSize[0] || MIN_WIDTH, MIN_WIDTH), Math.max(oldSize[1] || MIN_HEIGHT, MIN_HEIGHT)])
   renderAll(node)
-  ensureData().then(() => renderAll(node)).catch(() => {})
+  ensureData('input').then(() => renderAll(node)).catch(() => {})
   const previousConfigure = node.onConfigure
   node.onConfigure = function (...args) {
     previousConfigure?.apply(this, args)

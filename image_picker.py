@@ -27,6 +27,7 @@ _SUPPORTED_IMAGE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif"
 }
 _INPUT_SUFFIX = " [input]"
+_OUTPUT_SUFFIX = " [output]"
 
 
 def _default_state() -> Dict[str, Any]:
@@ -37,9 +38,19 @@ def _normalize_slot(value: Any) -> Optional[Dict[str, str]]:
     if not isinstance(value, dict):
         return None
     annotated = str(value.get("annotated", "")).strip()
-    if not annotated.endswith(_INPUT_SUFFIX):
+    storage_type = ""
+    suffix = ""
+    for candidate_suffix, candidate_type in (
+        (_INPUT_SUFFIX, "input"),
+        (_OUTPUT_SUFFIX, "output"),
+    ):
+        if annotated.endswith(candidate_suffix):
+            suffix = candidate_suffix
+            storage_type = candidate_type
+            break
+    if not storage_type:
         return None
-    relative_path = annotated[: -len(_INPUT_SUFFIX)].strip().replace("\\", "/")
+    relative_path = annotated[: -len(suffix)].strip().replace("\\", "/")
     posix = PurePosixPath(relative_path)
     windows = PureWindowsPath(relative_path)
     parts = relative_path.split("/")
@@ -52,15 +63,15 @@ def _normalize_slot(value: Any) -> Optional[Dict[str, str]]:
         or _suffix_lower(relative_path) not in _SUPPORTED_IMAGE_EXTENSIONS
     ):
         return None
-    storage_type = str(value.get("type", "input")).strip().lower() or "input"
-    if storage_type != "input":
+    declared_type = str(value.get("type", storage_type)).strip().lower() or storage_type
+    if declared_type != storage_type:
         return None
     parent = "" if str(posix.parent) == "." else str(posix.parent)
     return {
-        "annotated": f"{relative_path}{_INPUT_SUFFIX}",
+        "annotated": f"{relative_path}{suffix}",
         "filename": posix.name,
         "subfolder": parent,
-        "type": "input",
+        "type": storage_type,
     }
 
 
