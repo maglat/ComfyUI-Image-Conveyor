@@ -19,6 +19,37 @@ New nodes default to **Persistent references** mode:
 
 Additional local folders can be opened as removable browser tabs. The gallery is virtualized and designed to remain responsive with very large collections.
 
+## Image Picker — simple reference picking without a queue
+
+`Image Picker` (`ImagePicker`) is a second node shipped with this package. It is a stripped-down alternative to Image Conveyor for workflows where you just want to pick reference images and run — no conveyor queue, no pending/queued/processed states, no bookkeeping. Find it in the node search under **Image Picker**, category *image*.
+
+### Reference slots
+
+- Up to **15 persistent slots**: `ref_image_1` through `ref_image_15`.
+- Drag an image from the browser into a slot, drag slots onto each other to swap them, click × to clear a slot, or double-click an image to drop it into the first empty slot.
+- **Only connected slots are shown.** Connect `ref_image_1..N` to your image node and the node displays exactly those N slots. Disconnect a wire and the slot disappears again; connect nothing and all 15 slots are shown as a fallback. Slots that are filled but currently unconnected keep their image and reappear when you reconnect them.
+- Slots accept images from both the `input/` and `output/` directories (`path [input]` / `path [output]`).
+- Empty slots output `None`. Nodes such as Gemini Nano Banana filter `None` out automatically, so connecting all slots without filling every one is safe. Nodes that cannot handle `None` (e.g. `SaveImage`) should only be connected to filled slots.
+
+### Folder browser
+
+- Thumbnail gallery of the current ComfyUI `input/` folder; switch to the `output/` folder with the **Input** / **Output** tabs.
+- Subfolders appear as folder cards — double-click to open them. Use the breadcrumb or **↑ Up** to go back up a level.
+- **＋ Folder** creates a new subfolder in the current folder.
+- **Sort: Newest ↓ / Oldest ↑** toggles sorting by modification time; folders always stay on top.
+- **＋ Image** uploads files into the current folder, or drag files from your file explorer straight onto the gallery.
+
+### Selecting, deleting and moving
+
+- Click an image to select it, Ctrl/Cmd-click to add more; click a folder card to select the whole folder.
+- **🗑 Delete** permanently removes the selected images — or entire folders including their contents — from disk after a confirmation prompt.
+- Drag one or several selected images onto a folder card, a breadcrumb entry or **↑ Up** to move them into that folder (including back to the root). Name collisions are handled automatically (`name_1`, `name_2`, …).
+- Slots stay in sync: moving an image updates the slot path, deleting an image or its folder clears the affected slots.
+
+### Run time
+
+There is no queue and no status tracking. On **Run**, every filled slot is loaded via `LoadImage` and passed on as an `IMAGE` output.
+
 ## Reference Shelf
 
 The shelf contains eight persistent reference slots above the browser.
